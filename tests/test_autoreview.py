@@ -142,6 +142,32 @@ class AutoreviewWorkflowTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("validation: passed; reviewer: not invoked", result.stdout)
 
+    def test_balanced_validation_allows_trading_domain_token_identifiers(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            (repo / "market.py").write_text(
+                'token_id: str = "yes_token"\n'
+                'sell_token_requirements = "required"\n'
+                'token_bids = ["yes_token"]\n'
+                'yes_token = "YES1"\n',
+                encoding="utf-8",
+            )
+            result = autoreview(repo, "--mode", "local", "--validate-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("medium/credential-assignment", result.stderr)
+        self.assertIn("action=warning-continued", result.stderr)
+        self.assertNotIn("YES1", result.stderr)
+
+    def test_strict_validation_blocks_ambiguous_token_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            (repo / "market.py").write_text('yes_token = "YES1"\n', encoding="utf-8")
+            result = autoreview(
+                repo, "--mode", "local", "--secret-scan", "strict", "--validate-only",
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("medium/credential-assignment", result.stderr)
+
     def test_dry_run_does_not_bypass_main_path_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             repo = init_repo(Path(tempdir))
@@ -205,6 +231,20 @@ class AutoreviewWorkflowTests(unittest.TestCase):
         self.assertIn("unsafe paths", sensitive.stderr)
         self.assertIn("binary untracked", binary.stderr)
         self.assertIn("too large", large.stderr)
+
+    def test_oversized_bundle_error_routes_without_claiming_review(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            large = repo / "large.txt"
+            large.write_text("a" * 240_000 + "\n", encoding="utf-8")
+            git(repo, "add", "large.txt")
+            git(repo, "commit", "--quiet", "-m", "large base")
+            large.write_text("b" * 240_000 + "\n", encoding="utf-8")
+            result = autoreview(repo, "--mode", "local", "--validate-only")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("autoreview clean:", result.stdout)
+        self.assertIn("no reviewer was invoked", result.stderr)
+        self.assertIn("Use mc-autoreview", result.stderr)
 
     @unittest.skipIf(os.name == "nt", "backslash is a path separator on Windows")
     def test_ambiguous_backslash_filename_is_rejected_before_normalization(self) -> None:
@@ -274,6 +314,67 @@ class AutoreviewWorkflowTests(unittest.TestCase):
         self.assertNotIn(str(repo), "\n".join(recorded["argv"]))
         self.assertNotIn(str(repo), recorded["prompt"])
         self.assertFalse(HELPER["is_within"](Path(recorded["cwd"]), repo))
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+    def test_prompt_file_is_included_after_inline_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            repo = init_repo(root)
+            (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+            (repo / "review.md").write_text("Check response compatibility.\n", encoding="utf-8")
+            executable, record = fake_codex(root, CLEAN_REPORT)
+            result = autoreview(
+                repo,
+                "--mode",
+                "local",
+                "--codex-bin",
+                str(executable),
+                "--no-web-search",
+                "--prompt",
+                "Inline first.",
+                "--prompt-file",
+                "review.md",
+            )
+            prompt = json.loads(record.read_text(encoding="utf-8"))["prompt"]
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(prompt.index("Inline first."), prompt.index("# Prompt file: review.md"))
+
+    def test_validate_only_validates_prompt_file_content(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            provider_value = "gh" + "p_" + "A" * 24
+            (repo / "review.md").write_text(provider_value + "\n", encoding="utf-8")
+            git(repo, "add", "review.md")
+            git(repo, "commit", "--quiet", "-m", "review context")
+            (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+            result = autoreview(
+                repo, "--mode", "local", "--prompt-file", "review.md", "--validate-only",
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("validation: passed", result.stdout)
+        self.assertIn("prompt file review.md", result.stderr)
+
+    @unittest.skipUnless(hasattr(os, "symlink") and os.name != "nt", "requires POSIX symlinks")
+    def test_prompt_file_rejects_symlinked_path_components(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            real = repo / "real"
+            real.mkdir()
+            (real / "review.md").write_text("Safe context.\n", encoding="utf-8")
+            os.symlink(real, repo / "alias")
+            git(repo, "add", "real/review.md", "alias")
+            git(repo, "commit", "--quiet", "-m", "review context")
+            (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+            result = autoreview(
+                repo,
+                "--mode",
+                "local",
+                "--prompt-file",
+                "alias/review.md",
+                "--validate-only",
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("symlinked --prompt-file", result.stderr)
 
     @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
     def test_actionable_finding_and_malformed_report_exit_nonzero(self) -> None:

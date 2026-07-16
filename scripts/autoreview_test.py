@@ -126,6 +126,49 @@ class AutoreviewCoreTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "secret-like"):
                     AUTOREVIEW["require_no_secrets"](source, "fixture")
 
+    def test_balanced_secret_scan_allows_trading_identifiers(self) -> None:
+        AUTOREVIEW["EMITTED_SECRET_WARNINGS"].clear()
+        benign = (
+            'token_id: str = "yes_token"',
+            '"sell_token_requirements": "required"',
+            'token_bids = ["yes_token"]',
+        )
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            for source in benign:
+                with self.subTest(source=source):
+                    AUTOREVIEW["require_no_secrets"](source, "fixture", policy="balanced")
+        self.assertEqual(stderr.getvalue(), "")
+
+        warning = io.StringIO()
+        with contextlib.redirect_stderr(warning):
+            AUTOREVIEW["require_no_secrets"]('yes_token = "YES1"', "fixture", policy="balanced")
+        self.assertIn("secret-scan[medium/credential-assignment]", warning.getvalue())
+        self.assertIn("action=warning-continued", warning.getvalue())
+        self.assertNotIn("YES1", warning.getvalue())
+
+    def test_strict_secret_scan_blocks_ambiguous_token_fields(self) -> None:
+        with self.assertRaisesRegex(SystemExit, r"medium/credential-assignment"):
+            AUTOREVIEW["require_no_secrets"](
+                'yes_token = "YES1"', "fixture", policy="strict",
+            )
+
+    def test_secret_diagnostic_has_diff_path_and_source_line_without_value(self) -> None:
+        value = "gh" + "p_" + "A" * 24
+        patch = (
+            "diff --git a/src/trade.py b/src/trade.py\n"
+            "--- a/src/trade.py\n"
+            "+++ b/src/trade.py\n"
+            "@@ -41,1 +42,1 @@\n"
+            f'+access_token = "{value}"\n'
+        )
+        with self.assertRaises(SystemExit) as raised:
+            AUTOREVIEW["require_no_secrets"](patch, "staged diff", policy="balanced")
+        message = str(raised.exception)
+        self.assertIn("source=src/trade.py", message)
+        self.assertIn("line=42", message)
+        self.assertIn("fingerprint=", message)
+        self.assertNotIn(value, message)
+
     def test_non_secret_sentinels_placeholders_and_multiline_calls_are_allowed(self) -> None:
         benign = (
             "to" + "ken = None",
@@ -142,11 +185,12 @@ class AutoreviewCoreTests(unittest.TestCase):
 
     def test_bundled_python_sources_pass_their_own_content_gate(self) -> None:
         sources = (SCRIPT, Path(__file__), SCRIPT.parents[1] / "tests" / "test_autoreview.py")
-        for source in sources:
-            with self.subTest(source=source.name):
-                AUTOREVIEW["require_no_secrets"](
-                    source.read_text(encoding="utf-8"), f"bundled source {source.name}",
-                )
+        with contextlib.redirect_stderr(io.StringIO()):
+            for source in sources:
+                with self.subTest(source=source.name):
+                    AUTOREVIEW["require_no_secrets"](
+                        source.read_text(encoding="utf-8"), f"bundled source {source.name}",
+                    )
 
     def test_report_validation_keeps_changed_and_drops_out_of_scope_findings(self) -> None:
         report = dict(CLEAN_REPORT)
@@ -244,6 +288,36 @@ class AutoreviewCoreTests(unittest.TestCase):
         self.assertEqual(selected["no_proxy"], "localhost,127.0.0.1")
         self.assertEqual(selected["SystemRoot"], r"C:\Windows")
         self.assertNotIn("UNSAFE", selected)
+
+    def test_prompt_file_is_repo_relative_stable_utf8_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            (repo / "review.md").write_text("Check the public response contract.\n", encoding="utf-8")
+            namespace = argparse.Namespace(prompt=["Inline context."], prompt_file=["review.md"])
+            context = AUTOREVIEW["load_prompt_context"](namespace, repo)
+            self.assertLess(context.index("Inline context."), context.index("# Prompt file: review.md"))
+            namespace.prompt_file = [str((repo / "review.md").resolve())]
+            with self.assertRaisesRegex(SystemExit, "repository-relative"):
+                AUTOREVIEW["load_prompt_context"](namespace, repo)
+
+    def test_run_with_heartbeat_preserves_output_and_reports_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                result = AUTOREVIEW["run_with_heartbeat"](
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sys,time; data=sys.stdin.read(); time.sleep(0.05); print(data)",
+                    ],
+                    Path(tempdir),
+                    dict(os.environ),
+                    "bundle",
+                    heartbeat_seconds=0.01,
+                )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "bundle")
+        self.assertIn("review still running: codex", stderr.getvalue())
 
     def test_validate_only_rejects_changes_during_bundle_construction(self) -> None:
         build = mock.Mock(side_effect=[("first", {"app.py"}), ("second", {"app.py"})])

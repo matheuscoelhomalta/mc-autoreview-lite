@@ -1,6 +1,6 @@
 ---
 name: mc-autoreview-lite
-description: "User-invoked Codex pre-commit and pre-ship review. Bare $mc-autoreview-lite runs a lean local review-fix-verify loop until no accepted/actionable findings remain; arguments select local, branch, commit, automatic, dry-run, or validation-only review."
+description: "User-invoked Codex pre-commit and pre-ship review. Bare $mc-autoreview-lite runs a lean, scope-bounded local review-fix-verify loop with balanced credential scanning until no accepted/actionable findings remain; arguments select local, branch, commit, automatic, strict scanning, prompt files, dry-run, or validation-only review."
 ---
 
 # MC Autoreview Lite
@@ -9,13 +9,13 @@ Use the bundled helper as a closeout gate. It sends only a validated change bund
 
 ## Run the loop
 
-1. Freeze the request, review target, changed files, intended behavior, and staged state.
+1. Freeze the request, review target, changed files, intended behavior, owner boundary, and staged state.
 2. Resolve the bundled helper from the directory containing this `SKILL.md`, while keeping the target repository as the working directory. On macOS/Linux, set `AUTOREVIEW="<absolute-skill-directory>/scripts/autoreview"`; on PowerShell, set `$AUTOREVIEW = Join-Path "<absolute-skill-directory>" "scripts\autoreview"`.
 3. Run `"$AUTOREVIEW" --mode local --engine codex` on macOS/Linux. On Windows, run `python $AUTOREVIEW --mode local --engine codex`.
-4. Verify every finding in the real working tree. Reject speculative, out-of-scope, or overcomplicated advice.
+4. Verify every finding in the real working tree, adjacent code, and relevant dependency contracts. Reject speculative, out-of-scope, or overcomplicated advice.
 5. Apply the smallest confirmed in-scope fix without staging it. Preserve the user's staged state.
 6. Run focused tests that exercise the changed behavior.
-7. Rerun the same explicit target until the helper prints `autoreview clean: no accepted/actionable findings reported` or a real blocker remains.
+7. Rerun the same explicit target only after an accepted fix until the helper prints `autoreview clean: no accepted/actionable findings reported` or a real blocker remains.
 
 The helper reviews; the primary agent alone edits and tests. Do not claim a clean review after validation or reviewer failure.
 
@@ -30,15 +30,36 @@ The helper reviews; the primary agent alone edits and tests. Do not claim a clea
 
 `uncommitted` aliases `local`. `auto` chooses local changes first, then a non-main branch against `--base` or `origin/main`. The helper never fetches.
 
-Preview selection with `--dry-run`. Build and fail-closed validate the complete bundle without contacting Codex with `--validate-only`. Split a change if validation reports binary, gitlink, sensitive, non-UTF-8, symlinked, or oversized input.
+Preview selection with `--dry-run`. Build and validate the complete bundle without contacting Codex with `--validate-only`. Keep target and model fixed between reruns; only the documented Sol-to-Terra account-access fallback may change the model.
+
+Add inline context with `--prompt`. Add longer versioned context with a repository-relative `--prompt-file`; inline prompts are inserted first, followed by prompt files. Do not use datasets or panels in Lite.
+
+## Decide findings
+
+Classify each verified finding before editing:
+
+- **Blocker:** introduced or exposed by the diff and fixable inside the current contract; apply the smallest correct fix.
+- **Follow-up:** real but adjacent, broader, or owned elsewhere; report it without expanding this change.
+- **Escalate:** requires a new protocol, API, storage contract, migration, release process, ownership boundary, or product decision; stop and ask for direction.
+
+Inspect sibling instances only inside the frozen scope. If every finding is rejected and no code changes, do not rerun merely to obtain different wording. After two review-triggered correction rounds without convergence, pause and reclassify every remaining finding before continuing.
+
+## Handle validation
+
+Use balanced credential scanning by default. High-confidence signatures and strong credential assignments block before remote review. Ambiguous standalone or suffix `token` fields produce a sanitized warning and continue without changing the bundle. Pass `--secret-scan strict` only when the user requests fail-closed treatment of ambiguous matches.
+
+Never weaken high-confidence detection or modify product/test identifiers merely to satisfy the scanner. Treat a scanner diagnostic as infrastructure evidence, not a product finding. Do not claim a review occurred when validation stopped before Codex.
+
+Lite reviews one complete integrated bundle. If it is too large, use `mc-autoreview` for validated multi-pass review or split it into semantically coherent targets. Never truncate or silently omit lockfiles, schemas, manifests, policies, or other meaningful artifacts.
+
+Allow long reviews to finish. Treat advancing `review still running: codex ...` heartbeats as healthy progress, not a hang.
 
 ## Boundaries
 
 - Run only when the user invokes `$mc-autoreview-lite` or explicitly asks for it.
 - Invocation authorizes remote Codex review, in-scope fixes, focused tests, and review reruns. It does not authorize commits, pushes, PRs, installs, migrations, public contract changes, or broader product work.
-- Keep the review target fixed between reruns. If a finding requires a new contract, owner boundary, migration, release process, or product decision, stop and report it instead of expanding scope.
+- Preserve the user's staged state. Keep review-triggered edits unstaged.
 - Treat review output as advisory. Inspect the real code path before changing anything.
-- Never weaken or bypass bundle validation. A scanner false positive is a helper issue, not a product-code finding.
 - A source review does not prove user-visible behavior; run suitable CLI, API, UI, or artifact checks separately.
 
 ## Report
