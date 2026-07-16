@@ -1,0 +1,322 @@
+from __future__ import annotations
+
+import json
+import os
+import runpy
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+SCRIPT = Path(__file__).parents[1] / "scripts" / "autoreview"
+SKILL = Path(__file__).parents[1] / "SKILL.md"
+AGENT = Path(__file__).parents[1] / "agents" / "openai.yaml"
+HELPER = runpy.run_path(str(SCRIPT))
+
+CLEAN_REPORT = {
+    "findings": [],
+    "overall_correctness": "patch is correct",
+    "overall_explanation": "clean",
+    "overall_confidence": 0.9,
+}
+
+
+def run(command: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        cwd=cwd,
+        check=check,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def git(repo: Path, *args: str) -> str:
+    return run(["git", *args], repo).stdout
+
+
+def init_repo(root: Path) -> Path:
+    repo = root / "repo"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    git(repo, "config", "user.name", "Autoreview Test")
+    git(repo, "config", "user.email", "autoreview@example.com")
+    (repo / "app.py").write_text("value = 1\n", encoding="utf-8")
+    git(repo, "add", "app.py")
+    git(repo, "commit", "--quiet", "-m", "base")
+    return repo
+
+
+def autoreview(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return run([sys.executable, str(SCRIPT), *args], repo, check=False)
+
+
+def fake_codex(
+    root: Path,
+    report: dict[str, object] | str,
+    mutate: Path | None = None,
+) -> tuple[Path, Path]:
+    record = root / "record.json"
+    executable = root / "fake-codex"
+    mutation = (
+        f"pathlib.Path({str(mutate)!r}).write_text('review mutation\\n', encoding='utf-8')\n"
+        if mutate
+        else ""
+    )
+    executable.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        f"record = pathlib.Path({str(record)!r})\n"
+        "argv = sys.argv[1:]\n"
+        "prompt = sys.stdin.read()\n"
+        "output = pathlib.Path(argv[argv.index('--output-last-message') + 1])\n"
+        f"payload = {report!r}\n"
+        "output.write_text(json.dumps(payload) if isinstance(payload, dict) else payload, encoding='utf-8')\n"
+        f"{mutation}"
+        "record.write_text(json.dumps({'cwd': os.getcwd(), 'argv': argv, 'prompt': prompt}))\n",
+        encoding="utf-8",
+    )
+    executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
+    return executable, record
+
+
+class AutoreviewWorkflowTests(unittest.TestCase):
+    def test_skill_contract_keeps_the_complete_primary_agent_loop(self) -> None:
+        skill = SKILL.read_text(encoding="utf-8")
+        agent = AGENT.read_text(encoding="utf-8")
+        for required in (
+            "Freeze the request",
+            "Verify every finding in the real working tree",
+            "Apply the smallest confirmed in-scope fix without staging it",
+            "Run focused tests",
+            "Rerun the same explicit target",
+            "autoreview clean: no accepted/actionable findings reported",
+            "directory containing this `SKILL.md`",
+            '"$AUTOREVIEW" --mode local --engine codex',
+            "python $AUTOREVIEW --mode local --engine codex",
+            "The helper reviews; the primary agent alone edits and tests",
+            "does not authorize commits",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, skill)
+        self.assertIn("allow_implicit_invocation: false", agent)
+
+    def test_skill_never_resolves_the_helper_from_the_target_repository(self) -> None:
+        skill = SKILL.read_text(encoding="utf-8")
+        self.assertNotIn("`scripts/autoreview", skill)
+        self.assertNotIn("\n scripts/autoreview", skill)
+
+    def test_help_works_through_python_for_cross_platform_invocation(self) -> None:
+        result = run([sys.executable, str(SCRIPT), "--help"], Path.cwd(), check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--validate-only", result.stdout)
+        self.assertIn("local,uncommitted,branch,commit", result.stdout.replace("auto,", ""))
+
+    def test_local_bundle_contains_staged_unstaged_and_untracked_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+            git(repo, "add", "app.py")
+            (repo / "app.py").write_text("value = 3\n", encoding="utf-8")
+            (repo / "new.py").write_text("added = True\n", encoding="utf-8")
+            bundle, paths = HELPER["local_bundle"](repo)
+        self.assertEqual(paths, {"app.py", "new.py"})
+        self.assertIn("# Staged Diff", bundle)
+        self.assertIn("+value = 2", bundle)
+        self.assertIn("# Unstaged Diff", bundle)
+        self.assertIn("+value = 3", bundle)
+        self.assertIn('path: "new.py"', bundle)
+
+    def test_validate_only_builds_bundle_without_reviewer(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+            result = autoreview(
+                repo, "--mode", "local", "--engine", "codex",
+                "--codex-bin", "definitely-missing-codex", "--validate-only",
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("validation: passed; reviewer: not invoked", result.stdout)
+
+    def test_dry_run_does_not_bypass_main_path_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            provider_value = "gh" + "p_" + "A" * 24
+            (repo / "leak.txt").write_text(provider_value, encoding="utf-8")
+            preview = autoreview(repo, "--mode", "local", "--dry-run")
+            validation = autoreview(repo, "--mode", "local", "--validate-only")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertNotEqual(validation.returncode, 0)
+        self.assertIn("secret-like content", validation.stderr)
+
+    def test_secret_like_branch_name_is_rejected_before_dry_run_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            provider_value = "gh" + "p_" + "A" * 24
+            git(repo, "checkout", "-q", "-b", provider_value)
+            result = autoreview(repo, "--mode", "branch", "--base", "HEAD", "--dry-run")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(provider_value, result.stdout)
+        self.assertIn("secret-like content", result.stderr)
+
+    def test_secret_like_commit_ref_and_untracked_filename_are_rejected(self) -> None:
+        provider_value = "gh" + "p_" + "A" * 24
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            git(repo, "tag", provider_value)
+            commit = autoreview(repo, "--mode", "commit", "--commit", provider_value, "--dry-run")
+            (repo / f"{provider_value}.txt").write_text("safe content\n", encoding="utf-8")
+            local = autoreview(repo, "--mode", "local", "--validate-only")
+        self.assertNotEqual(commit.returncode, 0)
+        self.assertNotIn(provider_value, commit.stdout)
+        self.assertIn("secret-like content", commit.stderr)
+        self.assertNotEqual(local.returncode, 0)
+        self.assertIn("secret-like content", local.stderr)
+
+    def test_branch_and_commit_modes_validate_complete_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            base = git(repo, "rev-parse", "HEAD").strip()
+            git(repo, "checkout", "-q", "-b", "feature")
+            (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+            git(repo, "commit", "-qam", "change")
+            branch = autoreview(repo, "--mode", "branch", "--base", base, "--validate-only")
+            commit = autoreview(repo, "--mode", "commit", "--commit", "HEAD", "--validate-only")
+        self.assertEqual(branch.returncode, 0, branch.stderr)
+        self.assertEqual(commit.returncode, 0, commit.stderr)
+        self.assertIn("autoreview target: branch", branch.stdout)
+        self.assertIn("autoreview target: commit", commit.stdout)
+
+    def test_sensitive_binary_and_oversized_input_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            (repo / ".env").write_text("placeholder=true\n", encoding="utf-8")
+            sensitive = autoreview(repo, "--mode", "local", "--validate-only")
+            (repo / ".env").unlink()
+            (repo / "image.bin").write_bytes(b"before\0after")
+            binary = autoreview(repo, "--mode", "local", "--validate-only")
+            (repo / "image.bin").unlink()
+            (repo / "large.txt").write_text("x" * (HELPER["MAX_FILE_BYTES"] + 1), encoding="utf-8")
+            large = autoreview(repo, "--mode", "local", "--validate-only")
+        self.assertIn("unsafe paths", sensitive.stderr)
+        self.assertIn("binary untracked", binary.stderr)
+        self.assertIn("too large", large.stderr)
+
+    @unittest.skipIf(os.name == "nt", "backslash is a path separator on Windows")
+    def test_ambiguous_backslash_filename_is_rejected_before_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            (repo / r"foo\bar.py").write_text("value = 2\n", encoding="utf-8")
+            result = autoreview(repo, "--mode", "local", "--validate-only")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ambiguous backslash", result.stderr)
+
+    def test_tracked_sensitive_paths_are_blocked_in_every_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            base = git(repo, "rev-parse", "HEAD").strip()
+            (repo / ".env").write_text("placeholder=true\n", encoding="utf-8")
+            git(repo, "add", ".env")
+            local = autoreview(repo, "--mode", "local", "--validate-only")
+            git(repo, "commit", "--quiet", "-m", "sensitive")
+            branch = autoreview(repo, "--mode", "branch", "--base", base, "--validate-only")
+            commit = autoreview(repo, "--mode", "commit", "--commit", "HEAD", "--validate-only")
+        for result in (local, branch, commit):
+            with self.subTest(mode=result.stdout.splitlines()[0]):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unsafe paths", result.stderr)
+
+    def test_tracked_binary_and_gitlink_changes_are_blocked_in_every_mode(self) -> None:
+        for kind in ("binary", "gitlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tempdir:
+                repo = init_repo(Path(tempdir))
+                base = git(repo, "rev-parse", "HEAD").strip()
+                if kind == "binary":
+                    (repo / "image.bin").write_bytes(b"before\0after")
+                    git(repo, "add", "image.bin")
+                else:
+                    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base},vendor/sub")
+                local = autoreview(repo, "--mode", "local", "--validate-only")
+                git(repo, "commit", "--quiet", "-m", kind)
+                branch = autoreview(repo, "--mode", "branch", "--base", base, "--validate-only")
+                commit = autoreview(repo, "--mode", "commit", "--commit", "HEAD", "--validate-only")
+            expected = "binary changes" if kind == "binary" else "gitlink/submodule"
+            for result in (local, branch, commit):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+
+    @unittest.skipUnless(hasattr(os, "symlink") and os.name != "nt", "requires POSIX symlinks")
+    def test_untracked_symlink_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            os.symlink(repo / "app.py", repo / "link.py")
+            result = autoreview(repo, "--mode", "local", "--validate-only")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("non-regular untracked file", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+    def test_clean_review_exit_zero_and_reviewer_cannot_edit_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            repo = init_repo(root)
+            (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+            executable, record = fake_codex(root, CLEAN_REPORT)
+            result = autoreview(
+                repo, "--mode", "local", "--codex-bin", str(executable), "--no-web-search",
+            )
+            recorded = json.loads(record.read_text(encoding="utf-8"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("autoreview clean: no accepted/actionable findings reported", result.stdout)
+        self.assertNotIn(str(repo), "\n".join(recorded["argv"]))
+        self.assertNotIn(str(repo), recorded["prompt"])
+        self.assertFalse(HELPER["is_within"](Path(recorded["cwd"]), repo))
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+    def test_actionable_finding_and_malformed_report_exit_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            repo = init_repo(root)
+            (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+            report = dict(CLEAN_REPORT)
+            report.update(
+                findings=[{
+                    "title": "Broken value",
+                    "body": "The new value breaks callers.",
+                    "priority": "P1",
+                    "confidence": 0.95,
+                    "category": "bug",
+                    "code_location": {"file_path": "app.py", "line": 1},
+                }],
+                overall_correctness="patch is incorrect",
+            )
+            executable, _ = fake_codex(root, report)
+            found = autoreview(repo, "--mode", "local", "--codex-bin", str(executable), "--no-web-search")
+            malformed_executable, _ = fake_codex(root, "not json")
+            malformed = autoreview(repo, "--mode", "local", "--codex-bin", str(malformed_executable), "--no-web-search")
+        self.assertEqual(found.returncode, 1)
+        self.assertIn("autoreview findings: 1", found.stdout)
+        self.assertNotEqual(malformed.returncode, 0)
+        self.assertIn("not structured JSON", malformed.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+    def test_source_mutation_during_review_prevents_clean_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            repo = init_repo(root)
+            app = repo / "app.py"
+            app.write_text("value = 2\n", encoding="utf-8")
+            executable, _ = fake_codex(root, CLEAN_REPORT, mutate=app)
+            result = autoreview(
+                repo, "--mode", "local", "--codex-bin", str(executable), "--no-web-search",
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("autoreview clean:", result.stdout)
+        self.assertIn("source changed during review", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

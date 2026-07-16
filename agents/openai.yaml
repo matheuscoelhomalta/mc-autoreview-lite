@@ -1,0 +1,7 @@
+interface:
+  display_name: "MC Autoreview Lite"
+  short_description: "Lean Codex review-fix convergence loop"
+  default_prompt: "Use $mc-autoreview-lite to review local changes with Codex, verify findings, fix confirmed issues, test, and repeat until clean."
+
+policy:
+  allow_implicit_invocation: false
