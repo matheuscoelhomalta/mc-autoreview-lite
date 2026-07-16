@@ -128,8 +128,62 @@ class AutoreviewWorkflowTests(unittest.TestCase):
         self.assertIn("# Staged Diff", bundle)
         self.assertIn("+value = 2", bundle)
         self.assertIn("# Unstaged Diff", bundle)
+        self.assertIn("mode: 100644", bundle)
         self.assertIn("+value = 3", bundle)
         self.assertIn('path: "new.py"', bundle)
+
+    def test_balanced_bundle_redacts_common_aws_secret_assignments(self) -> None:
+        secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            (repo / "config.yml").write_text(
+                f'"AWS_SECRET_ACCESS_KEY": "{secret}"\n',
+                encoding="utf-8",
+            )
+            bundle, _ = HELPER["local_bundle"](repo)
+        self.assertNotIn(secret, bundle)
+        self.assertIn("AUTOREVIEW_REDACTED:aws-secret-access-key", bundle)
+
+    def test_local_validate_only_supports_unborn_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = Path(tempdir) / "repo"
+            repo.mkdir()
+            git(repo, "init", "--quiet")
+            (repo / "new.py").write_text("value = 1\n", encoding="utf-8")
+            result = autoreview(repo, "--mode", "local", "--validate-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("validation: passed", result.stdout)
+
+    def test_strict_bundle_blocks_yaml_assignment_in_tracked_patch(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            (repo / "config.yml").write_text("enabled: true\n", encoding="utf-8")
+            git(repo, "add", "config.yml")
+            git(repo, "commit", "--quiet", "-m", "add config")
+            (repo / "config.yml").write_text(
+                "password: test\n  actual-production-secret\n",
+                encoding="utf-8",
+            )
+            original_policy = HELPER["protect_secret_like_content"].__globals__["ACTIVE_SECRET_SCAN_POLICY"]
+            HELPER["protect_secret_like_content"].__globals__["ACTIVE_SECRET_SCAN_POLICY"] = "strict"
+            try:
+                with self.assertRaisesRegex(SystemExit, "yaml-multiline-credential-assignment"):
+                    HELPER["local_bundle"](repo)
+            finally:
+                HELPER["protect_secret_like_content"].__globals__["ACTIVE_SECRET_SCAN_POLICY"] = original_policy
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable mode fixture")
+    def test_untracked_executable_mode_is_in_bundle_and_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            script = repo / "new.sh"
+            script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            plain, _ = HELPER["local_bundle"](repo)
+            script.chmod(script.stat().st_mode | stat.S_IXUSR)
+            executable, _ = HELPER["local_bundle"](repo)
+        self.assertIn("mode: 100644", plain)
+        self.assertIn("mode: 100755", executable)
+        self.assertNotEqual(plain, executable)
 
     def test_validate_only_builds_bundle_without_reviewer(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
@@ -221,6 +275,15 @@ class AutoreviewWorkflowTests(unittest.TestCase):
         self.assertIn("autoreview target: branch", branch.stdout)
         self.assertIn("autoreview target: commit", commit.stdout)
 
+    def test_empty_commit_is_not_reported_as_reviewed_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            git(repo, "commit", "--quiet", "--allow-empty", "-m", "metadata only")
+            result = autoreview(repo, "--mode", "commit", "--commit", "HEAD", "--validate-only")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no commit changes to review", result.stderr)
+        self.assertNotIn("validation: passed", result.stdout)
+
     def test_sensitive_filename_continues_while_unreviewable_input_still_stops(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             repo = init_repo(Path(tempdir))
@@ -310,6 +373,28 @@ class AutoreviewWorkflowTests(unittest.TestCase):
             for result in (local, branch, commit):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(expected, result.stderr)
+
+    def test_forced_text_attribute_cannot_send_nul_patch(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            (repo / ".gitattributes").write_text("blob.bin diff\n", encoding="utf-8")
+            (repo / "blob.bin").write_bytes(b"before\0value\n")
+            git(repo, "add", ".gitattributes", "blob.bin")
+            git(repo, "commit", "--quiet", "-m", "binary base")
+            (repo / "blob.bin").write_bytes(b"after\0value\n")
+            result = autoreview(repo, "--mode", "local", "--validate-only")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("patch contains NUL bytes", result.stderr)
+
+    def test_secret_like_binary_filename_is_sanitized_in_diagnostics(self) -> None:
+        token = "gh" + "p_" + "A" * 24
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            (repo / f"{token}.bin").write_bytes(b"x\0y")
+            result = autoreview(repo, "--mode", "local", "--validate-only")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(token, result.stderr)
+        self.assertIn("AUTOREVIEW_REDACTED:github-token", result.stderr)
 
     @unittest.skipUnless(hasattr(os, "symlink") and os.name != "nt", "requires POSIX symlinks")
     def test_untracked_symlink_is_rejected(self) -> None:
@@ -488,6 +573,37 @@ class AutoreviewWorkflowTests(unittest.TestCase):
             )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("symlinked --prompt-file", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+    def test_prompt_file_mutation_during_review_prevents_clean_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            repo = init_repo(root)
+            (repo / ".gitignore").write_text("review.md\n", encoding="utf-8")
+            git(repo, "add", ".gitignore")
+            git(repo, "commit", "--quiet", "-m", "ignore review context")
+            prompt_file = repo / "review.md"
+            prompt_file.write_text("old context\n", encoding="utf-8")
+            (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+            executable, _ = fake_codex(root, CLEAN_REPORT, mutate=prompt_file)
+            result = autoreview(
+                repo,
+                "--mode", "local",
+                "--prompt-file", "review.md",
+                "--codex-bin", str(executable),
+                "--no-web-search",
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("autoreview clean:", result.stdout)
+        self.assertIn("source changed during review", result.stderr)
+
+    def test_target_snapshot_changes_when_branch_identity_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            before = HELPER["target_snapshot"](repo, "local", None, "HEAD")
+            git(repo, "branch", "-m", "renamed")
+            after = HELPER["target_snapshot"](repo, "local", None, "HEAD")
+        self.assertNotEqual(before, after)
 
     @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
     def test_actionable_finding_and_malformed_report_exit_nonzero(self) -> None:

@@ -89,10 +89,12 @@ def load_reference_contract() -> dict[str, Any]:
     )
 
     schema = reference["SCHEMA"]
+    finding_schema = schema["properties"]["findings"]["items"]
+    location_schema = finding_schema["properties"]["code_location"]
     report_contract = {
         "top_level_keys": tuple(schema["required"]),
-        "finding_keys": tuple(schema["properties"]["findings"]["items"]["required"]),
-        "location_keys": ("file_path", "line"),
+        "finding_keys": tuple(finding_schema["required"]),
+        "location_keys": tuple(location_schema["required"]),
         "correctness": tuple(schema["properties"]["overall_correctness"]["enum"]),
         "priorities": tuple(
             schema["properties"]["findings"]["items"]["properties"]["priority"]["enum"]
