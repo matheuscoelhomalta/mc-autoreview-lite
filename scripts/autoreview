@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import hashlib
 import json
@@ -199,6 +200,7 @@ SECRET_PATTERNS = (
 )
 SECRET_ASSIGNMENT_PATTERN = re.compile(
     r"""(?ix)
+    (?<!\$\{)
     (?<![A-Za-z0-9_$-])
     [\"']?(?P<key>[A-Za-z_$][A-Za-z0-9_$-]*)[\"']?
     [ \t]*(?:
@@ -209,7 +211,7 @@ SECRET_ASSIGNMENT_PATTERN = re.compile(
     (?:
         (?P<quote>[\"'`])(?P<quoted>[^\r\n]*?)(?P=quote)
         |
-        (?P<bare>[^\s,;#}]+)
+        (?P<bare>\$\{[^}\r\n]+\}|[^\s,;#}]+)
     )
     """
 )
@@ -222,11 +224,6 @@ YAML_PAYLOAD_ASSIGNMENT_PATTERN = re.compile(
     r'''(?i)^[ \t]*(?:-[ \t]+)?["']?'''
     r'''(?P<key>[A-Za-z_$][A-Za-z0-9_$-]*)["']?[ \t]*:[ \t]*'''
     r"(?P<value>[^#\r\n]*?)[ \t]*(?:#.*)?$"
-)
-YAML_FLOW_SECRET_ASSIGNMENT_PATTERN = re.compile(
-    r'''(?i)[{,][ \t]*["']?(?P<key>[A-Za-z_$][A-Za-z0-9_$-]*)["']?'''
-    r'''[ \t]*:[ \t]*(?:(?P<flow_quote>["'])(?P<flow_quoted>[^\r\n]*?)'''
-    r'''(?P=flow_quote)|(?P<flow_bare>[^,}\r\n]+))'''
 )
 PRIVATE_KEY_BEGIN_PATTERN = re.compile(
     r"-----BEGIN (?P<kind>(?:(?:RSA|DSA|EC|OPENSSH|ENCRYPTED) )?PRIVATE KEY|"
@@ -527,21 +524,154 @@ def unquoted_assignment_value(value: str) -> str:
     return stripped
 
 
+def parse_yaml_flow_quoted(text: str, start: int) -> tuple[str, int] | None:
+    quote = text[start]
+    value: list[str] = []
+    index = start + 1
+    while index < len(text):
+        char = text[index]
+        if char in "\r\n":
+            return None
+        if quote == "'" and char == "'" and index + 1 < len(text) and text[index + 1] == "'":
+            value.append("'")
+            index += 2
+            continue
+        if quote == '"' and char == "\\" and index + 1 < len(text):
+            escape = text[index + 1]
+            widths = {"x": 2, "u": 4, "U": 8}
+            if escape in widths:
+                width = widths[escape]
+                digits = text[index + 2:index + 2 + width]
+                if len(digits) != width or re.fullmatch(r"[0-9A-Fa-f]+", digits) is None:
+                    return None
+                try:
+                    value.append(chr(int(digits, 16)))
+                except ValueError:
+                    return None
+                index += 2 + width
+                continue
+            escapes = {
+                '"': '"', "\\": "\\", "/": "/", "0": "\0", "a": "\a",
+                "b": "\b", "t": "\t", "n": "\n", "v": "\v", "f": "\f",
+                "r": "\r", "e": "\x1b", " ": " ", "_": "\xa0",
+            }
+            if escape not in escapes:
+                return None
+            value.append(escapes[escape])
+            index += 2
+            continue
+        if char == quote:
+            return "".join(value), index + 1
+        value.append(char)
+        index += 1
+    return None
+
+
+def yaml_flow_delimiters(text: str) -> list[int]:
+    positions: list[int] = []
+    quote: str | None = None
+    interpolation_depth = 0
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char in "\r\n":
+            quote = None
+            interpolation_depth = 0
+            index += 1
+            continue
+        if quote is not None:
+            if quote == "'" and char == "'" and index + 1 < len(text) and text[index + 1] == "'":
+                index += 2
+                continue
+            if quote == '"' and char == "\\" and index + 1 < len(text):
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if text.startswith("${", index):
+            interpolation_depth += 1
+            index += 2
+            continue
+        if interpolation_depth:
+            if char == "{":
+                interpolation_depth += 1
+            elif char == "}":
+                interpolation_depth -= 1
+            index += 1
+            continue
+        if char in {'"', "'"}:
+            quote = char
+        elif char in "{[,":
+            positions.append(index)
+        index += 1
+    return positions
+
+
+def yaml_flow_assignments(text: str) -> list[tuple[str, str, int]]:
+    assignments: list[tuple[str, str, int]] = []
+    for delimiter in yaml_flow_delimiters(text):
+        index = delimiter + 1
+        while index < len(text) and text[index] in " \t":
+            index += 1
+        if index < len(text) and text[index] == "?":
+            index += 1
+            while index < len(text) and text[index] in " \t":
+                index += 1
+        key_start = index
+        if index < len(text) and text[index] in {'"', "'"}:
+            parsed_key = parse_yaml_flow_quoted(text, index)
+            if parsed_key is None:
+                continue
+            key, index = parsed_key
+        else:
+            key_match = re.match(r"[A-Za-z_$][A-Za-z0-9_$-]*", text[index:])
+            if key_match is None:
+                continue
+            key = key_match.group(0)
+            index += len(key)
+        while index < len(text) and text[index] in " \t":
+            index += 1
+        if index >= len(text) or text[index] != ":":
+            continue
+        index += 1
+        while index < len(text) and text[index] in " \t":
+            index += 1
+        if index < len(text) and text[index] in {'"', "'"}:
+            parsed_value = parse_yaml_flow_quoted(text, index)
+            if parsed_value is None:
+                continue
+            value, _ = parsed_value
+        else:
+            value_start = index
+            interpolation_depth = 0
+            while index < len(text):
+                if text.startswith("${", index):
+                    interpolation_depth += 1
+                    index += 2
+                    continue
+                if text[index] == "}" and interpolation_depth:
+                    interpolation_depth -= 1
+                    index += 1
+                    continue
+                if interpolation_depth == 0 and text[index] in ",}]\r\n":
+                    break
+                index += 1
+            value = text[value_start:index].strip()
+        assignments.append((key, value, key_start))
+    return assignments
+
+
 def strict_yaml_extended_scan(text: str, label: str) -> None:
-    for match in YAML_FLOW_SECRET_ASSIGNMENT_PATTERN.finditer(text):
-        key = match.group("key")
+    for key, value, position in yaml_flow_assignments(text):
         confidence = credential_key_confidence(key)
         if confidence is None:
             continue
-        value = (
-            match.group("flow_quoted")
-            if match.group("flow_quoted") is not None
-            else match.group("flow_bare").strip()
-        )
         if safe_assignment_value(value):
             continue
         diagnostic = secret_diagnostic(
-            text, label, match.start("key"), "yaml-flow-credential-assignment",
+            text, label, position, "yaml-flow-credential-assignment",
             confidence, value, key=key,
         )
         raise SystemExit(
@@ -709,6 +839,75 @@ def secret_diagnostic(
     )
 
 
+def valid_private_key_payload(parts: list[str]) -> bool:
+    if not parts:
+        return False
+    try:
+        decoded = base64.b64decode("".join(parts), validate=True)
+    except (ValueError, base64.binascii.Error):
+        return False
+    return len(decoded) >= 12
+
+
+def serialized_private_key_spans(text: str, *, patch: bool) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    search_from = 0
+    while True:
+        begin = PRIVATE_KEY_BEGIN_PATTERN.search(text, search_from)
+        if begin is None:
+            break
+        kind = begin.group("kind")
+        end = re.search(
+            rf"-----END {re.escape(kind)}-----",
+            text[begin.end():],
+        )
+        if end is None:
+            search_from = begin.end()
+            continue
+        end_start = begin.end() + end.start()
+        end_finish = begin.end() + end.end()
+        body = text[begin.end():end_start]
+        if patch and any(
+            line.startswith(("diff --git ", "@@ ", "--- ", "+++ "))
+            for line in body.splitlines()
+        ):
+            search_from = begin.end()
+            continue
+        normalized = body.replace(r"\/", "/")
+        normalized = re.sub(r"\\r\\n|\\n|\\r", "\n", normalized)
+        normalized = re.sub(
+            r'''["'`][ \t]*(?:(?:\+|\.)[ \t]*)?["'`]''',
+            "\n",
+            normalized,
+        )
+        payload_parts: list[str] = []
+        valid = True
+        for raw_line in normalized.splitlines():
+            logical = raw_line
+            if patch and logical[:1] in {"+", "-", " "}:
+                logical = logical[1:]
+            stripped = logical.strip()
+            stripped = re.sub(r'''^(?:(?:\+|\.)[ \t]*)?["'`]+''', "", stripped)
+            stripped = re.sub(r'''["'`]+(?:[ \t]*(?:\+|\.))?$''', "", stripped).strip()
+            if not stripped or re.fullmatch(r'''[+.,;()"'` \t]*''', stripped):
+                continue
+            if not payload_parts and PRIVATE_KEY_HEADER_PATTERN.fullmatch(stripped):
+                continue
+            if PRIVATE_KEY_CHECKSUM_PATTERN.fullmatch(stripped):
+                continue
+            if PRIVATE_KEY_PAYLOAD_PATTERN.fullmatch(stripped):
+                payload_parts.append(stripped)
+                continue
+            valid = False
+            break
+        if valid and valid_private_key_payload(payload_parts):
+            spans.append((begin.start(), end_finish))
+            search_from = end_finish
+        else:
+            search_from = begin.end()
+    return spans
+
+
 def private_key_spans(text: str, *, patch: bool) -> list[tuple[int, int]]:
     def views_for_line(raw_line: str) -> set[str]:
         if not patch:
@@ -720,15 +919,6 @@ def private_key_spans(text: str, *, patch: bool) -> list[tuple[int, int]]:
         if raw_line.startswith(" "):
             return {"old", "new"}
         return set()
-
-    def valid_payload(parts: list[str]) -> bool:
-        if not parts:
-            return False
-        try:
-            decoded = base64.b64decode("".join(parts), validate=True)
-        except (ValueError, base64.binascii.Error):
-            return False
-        return len(decoded) >= 12
 
     lines: list[tuple[int, str]] = []
     offset = 0
@@ -769,7 +959,7 @@ def private_key_spans(text: str, *, patch: bool) -> list[tuple[int, int]]:
             if end is not None:
                 accepted = any(
                     states[view]["valid"]
-                    and valid_payload(states[view]["payload"])
+                    and valid_private_key_payload(states[view]["payload"])
                     for view in line_views
                 )
                 for view in line_views:
@@ -837,7 +1027,9 @@ def protect_secret_like_content(
             + redaction_marker("literal-marker", value)
             + protected[match.end():]
         )
-    for start, end in reversed(private_key_spans(protected, patch=patch)):
+    key_spans = set(private_key_spans(protected, patch=patch))
+    key_spans.update(serialized_private_key_spans(protected, patch=patch))
+    for start, end in sorted(key_spans, reverse=True):
         value = protected[start:end]
         diagnostic = secret_diagnostic(
             protected, label, start, "private-key", "high", value,
@@ -1366,6 +1558,106 @@ def toml_inline_string_table(values: dict[str, str]) -> str:
     return "{" + entries + "}"
 
 
+def parse_codex_auth_config_fallback(text: str) -> dict[str, Any]:
+    config: dict[str, Any] = {}
+    pending_key: str | None = None
+    pending_value: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if pending_key is not None:
+            pending_value.append(raw_line)
+            try:
+                config[pending_key] = ast.literal_eval("\n".join(pending_value))
+            except SyntaxError:
+                continue
+            except ValueError:
+                pending_key = None
+                pending_value = []
+                continue
+            pending_key = None
+            pending_value = []
+            continue
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            break
+        match = re.fullmatch(
+            r"(cli_auth_credentials_store|forced_login_method|forced_chatgpt_workspace_id)"
+            r"\s*=\s*(.+)",
+            line,
+        )
+        if not match:
+            continue
+        key, value_text = match.groups()
+        try:
+            config[key] = ast.literal_eval(value_text)
+        except SyntaxError:
+            if value_text.lstrip().startswith("["):
+                pending_key = key
+                pending_value = [value_text]
+        except ValueError:
+            continue
+    return config
+
+
+def load_codex_auth_config(path: Path) -> dict[str, Any]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return {}
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        return parse_codex_auth_config_fallback(text)
+    try:
+        config = tomllib.loads(text)
+    except ValueError:
+        return {}
+    return config if isinstance(config, dict) else {}
+
+
+def codex_source_home(repo: Path) -> Path | None:
+    raw = os.environ.get("CODEX_HOME", "").strip()
+    candidate = Path(raw).expanduser() if raw else Path.home() / ".codex"
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if not resolved.is_dir() or is_within(resolved, repo):
+        return None
+    return resolved
+
+
+def codex_auth_config_flags(repo: Path) -> list[str]:
+    source_home = codex_source_home(repo)
+    if source_home is None:
+        return []
+    config = load_codex_auth_config(source_home / "config.toml")
+    flags: list[str] = []
+    credential_store = config.get("cli_auth_credentials_store")
+    if isinstance(credential_store, str) and credential_store in {
+        "file", "keyring", "auto", "ephemeral",
+    }:
+        flags.extend(["-c", f"cli_auth_credentials_store={json.dumps(credential_store)}"])
+    login_method = config.get("forced_login_method")
+    if isinstance(login_method, str) and login_method in {"chatgpt", "api"}:
+        flags.extend(["-c", f"forced_login_method={json.dumps(login_method)}"])
+    workspace_ids = config.get("forced_chatgpt_workspace_id")
+    if isinstance(workspace_ids, str) and workspace_ids.strip():
+        flags.extend([
+            "-c", f"forced_chatgpt_workspace_id={json.dumps(workspace_ids.strip())}",
+        ])
+    elif isinstance(workspace_ids, list):
+        normalized = [
+            value.strip()
+            for value in workspace_ids
+            if isinstance(value, str) and value.strip()
+        ]
+        if normalized:
+            flags.extend(["-c", f"forced_chatgpt_workspace_id={json.dumps(normalized)}"])
+    return flags
+
+
 def codex_command(
     args: argparse.Namespace,
     repo: Path,
@@ -1391,6 +1683,7 @@ def codex_command(
         "-c", f"model_reasoning_effort={json.dumps(args.thinking)}",
     ])
     command.extend(flag for setting in settings for flag in ("-c", setting))
+    command.extend(codex_auth_config_flags(repo))
     command.extend([
         "exec", *CODEX_EXEC_ISOLATION_FLAGS, "--ephemeral", "-C", str(workspace),
         "--output-schema", str(schema), "--output-last-message", str(output), "-",
@@ -1591,15 +1884,10 @@ def validate_report(report: dict[str, Any], changed_paths: dict[str, str]) -> di
                 file=sys.stderr,
             )
             continue
-        protected_path, original_path = resolved
-        location["file_path"] = original_path
-        for key in ("title", "body"):
-            finding[key] = restore_protected_paths(finding[key], changed_paths)
+        protected_path, _original_path = resolved
+        location["file_path"] = protected_path
         kept.append(finding)
     report["findings"] = kept
-    report["overall_explanation"] = restore_protected_paths(
-        report["overall_explanation"], changed_paths,
-    )
     if kept and report["overall_correctness"] == "patch is correct":
         report["overall_correctness"] = "patch is incorrect"
     if ignored and not kept:
@@ -1609,13 +1897,6 @@ def validate_report(report: dict[str, Any], changed_paths: dict[str, str]) -> di
             "changed-path manifest, so no actionable in-scope finding was accepted."
         )
     return report
-
-
-def restore_protected_paths(text: str, changed_paths: dict[str, str]) -> str:
-    restored = text
-    for protected, original in sorted(changed_paths.items(), key=lambda item: len(item[0]), reverse=True):
-        restored = restored.replace(protected, original)
-    return restored
 
 
 def print_report(report: dict[str, Any]) -> None:

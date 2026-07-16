@@ -464,7 +464,7 @@ class AutoreviewWorkflowTests(unittest.TestCase):
         self.assertIn("action=redacted-continued", result.stderr)
 
     @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
-    def test_redacted_finding_path_is_restored_before_printing(self) -> None:
+    def test_redacted_finding_path_stays_protected_when_printed(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)
             repo = init_repo(root)
@@ -479,14 +479,15 @@ class AutoreviewWorkflowTests(unittest.TestCase):
             report = dict(CLEAN_REPORT)
             report.update(
                 findings=[{
-                    "title": "Broken value",
-                    "body": "The changed value breaks the documented behavior.",
+                    "title": f"Broken value in {protected_path}",
+                    "body": f"The changed value in {protected_path} breaks behavior.",
                     "priority": "P1",
                     "confidence": 0.95,
                     "category": "bug",
                     "code_location": {"file_path": protected_path, "line": 1},
                 }],
                 overall_correctness="patch is incorrect",
+                overall_explanation=f"The finding in {protected_path} is actionable.",
             )
             executable, record = fake_codex(root, report)
             result = autoreview(
@@ -496,8 +497,8 @@ class AutoreviewWorkflowTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertNotIn(original_path, prompt)
         self.assertIn(protected_path, prompt)
-        self.assertIn(f"{original_path}:1", result.stdout)
-        self.assertNotIn(protected_path, result.stdout)
+        self.assertNotIn(original_path, result.stdout)
+        self.assertIn(f"{protected_path}:1", result.stdout)
 
     @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
     def test_prompt_file_is_included_after_inline_context(self) -> None:

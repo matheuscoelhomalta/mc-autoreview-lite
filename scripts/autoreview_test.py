@@ -201,6 +201,39 @@ class AutoreviewCoreTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "strict secret scan blocked"):
             AUTOREVIEW["protect_secret_like_content"](private_key, "fixture", policy="strict")
 
+        payload = "QUJDREVGR0hJSktMTU5PUA=="
+        serialized_cases = (
+            '"private_key":"-----BEGIN PRIVATE KEY-----\\n'
+            + payload
+            + '\\n-----END PRIVATE KEY-----"',
+            'const pem = "-----BEGIN PRIVATE KEY-----'
+            + payload
+            + '-----END PRIVATE KEY-----";',
+            '"private_key":"-----BEGIN PRIVATE KEY-----\\n'
+            + "/////////////////////w==".replace("/", r"\/")
+            + '\\n-----END PRIVATE KEY-----"',
+            'const decoy = "-----BEGIN PRIVATE KEY----- truncated"; '
+            'const pem = "-----BEGIN OPENSSH PRIVATE KEY-----'
+            + payload
+            + '-----END OPENSSH PRIVATE KEY-----";',
+            'const pem = "-----BEGIN PRIVATE KEY-----\\n" +\n'
+            + f'  "{payload}\\n" +\n'
+            + '  "-----END PRIVATE KEY-----";',
+            'const pem = "-----BEGIN PRIVATE KEY-----\\n" + "'
+            + "/////////////////////w=="
+            + '\\n" + "-----END PRIVATE KEY-----";',
+        )
+        for source in serialized_cases:
+            with self.subTest(source=source[:20]):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    protected = AUTOREVIEW["protect_secret_like_content"](source, "fixture")
+                self.assertNotIn(payload, protected)
+                self.assertIn("AUTOREVIEW_REDACTED:private-key", protected)
+                with self.assertRaisesRegex(SystemExit, "strict secret scan blocked"):
+                    AUTOREVIEW["protect_secret_like_content"](
+                        source, "fixture", policy="strict",
+                    )
+
     def test_standard_pgp_private_key_block_is_redacted(self) -> None:
         private_key = (
             "-----BEGIN PGP PRIVATE KEY BLOCK-----\n"
@@ -410,6 +443,11 @@ class AutoreviewCoreTests(unittest.TestCase):
         extended_yaml = (
             "+- {password: test actual-production-secret}",
             "+config: {access_token: test actual-production-token}",
+            "+[password: test actual-production-secret]",
+            "+{ ? password : test actual-production-secret }",
+            '+{"pass\\u0077ord": "actual-production-secret"}',
+            "+{password: 'te''actual-production-secret'}",
+            '+{password: "te\\"actual-production-secret"}',
             "+password: test\n+  actual-production-secret",
         )
         for content in extended_yaml:
@@ -433,6 +471,21 @@ class AutoreviewCoreTests(unittest.TestCase):
                 AUTOREVIEW["protect_secret_like_content"](
                     f'{{password: "{placeholder}"}}', "fixture", policy="strict",
                 )
+        AUTOREVIEW["protect_secret_like_content"](
+            "{password: ${PASSWORD}}", "fixture", policy="strict",
+        )
+        AUTOREVIEW["protect_secret_like_content"](
+            "{password: ${PASSWORD:-test}}", "fixture", policy="strict",
+        )
+        AUTOREVIEW["protect_secret_like_content"](
+            "{password: ${PASSWORD:?required}}", "fixture", policy="strict",
+        )
+        AUTOREVIEW["protect_secret_like_content"](
+            "config: {password: ${PASSWORD:-test}}", "fixture", policy="strict",
+        )
+        AUTOREVIEW["protect_secret_like_content"](
+            "config: {password: ${PASSWORD:?required}}", "fixture", policy="strict",
+        )
 
     def test_deleted_secret_diagnostic_uses_old_file_and_line(self) -> None:
         value = "gh" + "p_" + "A" * 24
@@ -674,16 +727,35 @@ class AutoreviewCoreTests(unittest.TestCase):
             repo = init_repo(root)
             workspace = root / "workspace"
             runtime = root / "runtime"
+            codex_home = root / "codex-home"
             workspace.mkdir()
             runtime.mkdir()
-            command = AUTOREVIEW["codex_command"](
-                args(sys.executable), repo, workspace, runtime,
-                runtime / "schema.json", runtime / "output.json", "test-model",
+            codex_home.mkdir()
+            (codex_home / "config.toml").write_text(
+                'cli_auth_credentials_store = "auto"\n'
+                'forced_login_method = "chatgpt"\n'
+                'forced_chatgpt_workspace_id = [" workspace-one ", "workspace-two"]\n'
+                'model = "must-not-leak"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}):
+                command = AUTOREVIEW["codex_command"](
+                    args(sys.executable), repo, workspace, runtime,
+                    runtime / "schema.json", runtime / "output.json", "test-model",
+                )
+            (codex_home / "config.toml").write_bytes(b"\xff\xfe")
+            self.assertEqual(
+                AUTOREVIEW["load_codex_auth_config"](codex_home / "config.toml"),
+                {},
             )
         joined = "\n".join(command)
         self.assertIn("--ignore-user-config", command)
         self.assertIn("--ignore-rules", command)
         self.assertIn('permissions.autoreview.filesystem={":minimal"="read",":workspace_roots"="read"}', command)
+        self.assertIn('cli_auth_credentials_store="auto"', command)
+        self.assertIn('forced_login_method="chatgpt"', command)
+        self.assertIn('forced_chatgpt_workspace_id=["workspace-one", "workspace-two"]', command)
+        self.assertNotIn('model="must-not-leak"', command)
         self.assertIn(str(workspace), command)
         self.assertNotIn(str(repo), joined)
 
