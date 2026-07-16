@@ -124,7 +124,7 @@ class AutoreviewWorkflowTests(unittest.TestCase):
             (repo / "app.py").write_text("value = 3\n", encoding="utf-8")
             (repo / "new.py").write_text("added = True\n", encoding="utf-8")
             bundle, paths = HELPER["local_bundle"](repo)
-        self.assertEqual(paths, {"app.py", "new.py"})
+        self.assertEqual(paths, {"app.py": "app.py", "new.py": "new.py"})
         self.assertIn("# Staged Diff", bundle)
         self.assertIn("+value = 2", bundle)
         self.assertIn("# Unstaged Diff", bundle)
@@ -154,9 +154,7 @@ class AutoreviewWorkflowTests(unittest.TestCase):
             )
             result = autoreview(repo, "--mode", "local", "--validate-only")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("medium/credential-assignment", result.stderr)
-        self.assertIn("action=warning-continued", result.stderr)
-        self.assertNotIn("YES1", result.stderr)
+        self.assertEqual(result.stderr, "")
 
     def test_strict_validation_blocks_ambiguous_token_fields(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
@@ -168,7 +166,7 @@ class AutoreviewWorkflowTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("medium/credential-assignment", result.stderr)
 
-    def test_dry_run_does_not_bypass_main_path_validation(self) -> None:
+    def test_balanced_validation_redacts_known_signature_and_continues(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             repo = init_repo(Path(tempdir))
             provider_value = "gh" + "p_" + "A" * 24
@@ -176,32 +174,38 @@ class AutoreviewWorkflowTests(unittest.TestCase):
             preview = autoreview(repo, "--mode", "local", "--dry-run")
             validation = autoreview(repo, "--mode", "local", "--validate-only")
         self.assertEqual(preview.returncode, 0, preview.stderr)
-        self.assertNotEqual(validation.returncode, 0)
-        self.assertIn("secret-like content", validation.stderr)
+        self.assertEqual(validation.returncode, 0, validation.stderr)
+        self.assertIn("action=redacted-continued", validation.stderr)
+        self.assertNotIn(provider_value, validation.stderr)
+        self.assertIn("validation: passed", validation.stdout)
 
-    def test_secret_like_branch_name_is_rejected_before_dry_run_output(self) -> None:
+    def test_secret_like_branch_name_is_sanitized_without_blocking_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             repo = init_repo(Path(tempdir))
             provider_value = "gh" + "p_" + "A" * 24
             git(repo, "checkout", "-q", "-b", provider_value)
             result = autoreview(repo, "--mode", "branch", "--base", "HEAD", "--dry-run")
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(provider_value, result.stdout)
-        self.assertIn("secret-like content", result.stderr)
+        self.assertNotIn(provider_value, result.stderr)
+        self.assertIn("AUTOREVIEW_REDACTED:github-token", result.stdout)
+        self.assertIn("action=redacted-continued", result.stderr)
 
-    def test_secret_like_commit_ref_and_untracked_filename_are_rejected(self) -> None:
+    def test_secret_like_commit_ref_and_untracked_filename_are_sanitized(self) -> None:
         provider_value = "gh" + "p_" + "A" * 24
         with tempfile.TemporaryDirectory() as tempdir:
             repo = init_repo(Path(tempdir))
             git(repo, "tag", provider_value)
             commit = autoreview(repo, "--mode", "commit", "--commit", provider_value, "--dry-run")
             (repo / f"{provider_value}.txt").write_text("safe content\n", encoding="utf-8")
+            git(repo, "add", f"{provider_value}.txt")
             local = autoreview(repo, "--mode", "local", "--validate-only")
-        self.assertNotEqual(commit.returncode, 0)
+        self.assertEqual(commit.returncode, 0, commit.stderr)
         self.assertNotIn(provider_value, commit.stdout)
-        self.assertIn("secret-like content", commit.stderr)
-        self.assertNotEqual(local.returncode, 0)
-        self.assertIn("secret-like content", local.stderr)
+        self.assertIn("AUTOREVIEW_REDACTED:github-token", commit.stdout)
+        self.assertEqual(local.returncode, 0, local.stderr)
+        self.assertNotIn(provider_value, local.stderr)
+        self.assertIn("action=redacted-continued", local.stderr)
 
     def test_branch_and_commit_modes_validate_complete_targets(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
@@ -217,7 +221,7 @@ class AutoreviewWorkflowTests(unittest.TestCase):
         self.assertIn("autoreview target: branch", branch.stdout)
         self.assertIn("autoreview target: commit", commit.stdout)
 
-    def test_sensitive_binary_and_oversized_input_fail_closed(self) -> None:
+    def test_sensitive_filename_continues_while_unreviewable_input_still_stops(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             repo = init_repo(Path(tempdir))
             (repo / ".env").write_text("placeholder=true\n", encoding="utf-8")
@@ -228,7 +232,8 @@ class AutoreviewWorkflowTests(unittest.TestCase):
             (repo / "image.bin").unlink()
             (repo / "large.txt").write_text("x" * (HELPER["MAX_FILE_BYTES"] + 1), encoding="utf-8")
             large = autoreview(repo, "--mode", "local", "--validate-only")
-        self.assertIn("unsafe paths", sensitive.stderr)
+        self.assertEqual(sensitive.returncode, 0, sensitive.stderr)
+        self.assertEqual(sensitive.stderr, "")
         self.assertIn("binary untracked", binary.stderr)
         self.assertIn("too large", large.stderr)
 
@@ -255,7 +260,7 @@ class AutoreviewWorkflowTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ambiguous backslash", result.stderr)
 
-    def test_tracked_sensitive_paths_are_blocked_in_every_mode(self) -> None:
+    def test_tracked_sensitive_paths_warn_and_continue_in_every_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             repo = init_repo(Path(tempdir))
             base = git(repo, "rev-parse", "HEAD").strip()
@@ -267,8 +272,25 @@ class AutoreviewWorkflowTests(unittest.TestCase):
             commit = autoreview(repo, "--mode", "commit", "--commit", "HEAD", "--validate-only")
         for result in (local, branch, commit):
             with self.subTest(mode=result.stdout.splitlines()[0]):
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("unsafe paths", result.stderr)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+
+    def test_strict_scan_blocks_sensitive_paths_and_credential_assignments(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            repo = init_repo(Path(tempdir))
+            (repo / ".env").write_text('access_token = "ordinary-test-label"\n', encoding="utf-8")
+            sensitive_path = autoreview(
+                repo, "--mode", "local", "--secret-scan", "strict", "--validate-only",
+            )
+            (repo / ".env").unlink()
+            (repo / "auth.py").write_text('access_token = "ordinary-test-label"\n', encoding="utf-8")
+            assignment = autoreview(
+                repo, "--mode", "local", "--secret-scan", "strict", "--validate-only",
+            )
+        self.assertNotEqual(sensitive_path.returncode, 0)
+        self.assertIn("sensitive-looking path", sensitive_path.stderr)
+        self.assertNotEqual(assignment.returncode, 0)
+        self.assertIn("credential-assignment", assignment.stderr)
 
     def test_tracked_binary_and_gitlink_changes_are_blocked_in_every_mode(self) -> None:
         for kind in ("binary", "gitlink"):
@@ -316,6 +338,83 @@ class AutoreviewWorkflowTests(unittest.TestCase):
         self.assertFalse(HELPER["is_within"](Path(recorded["cwd"]), repo))
 
     @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+    def test_balanced_redaction_removes_known_signature_from_codex_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            repo = init_repo(root)
+            provider_value = "gh" + "p_" + "A" * 24
+            (repo / "app.py").write_text(
+                f'fixture_token = "{provider_value}"\n',
+                encoding="utf-8",
+            )
+            executable, record = fake_codex(root, CLEAN_REPORT)
+            result = autoreview(
+                repo, "--mode", "local", "--codex-bin", str(executable), "--no-web-search",
+            )
+            prompt = json.loads(record.read_text(encoding="utf-8"))["prompt"]
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(provider_value, prompt)
+        self.assertIn("AUTOREVIEW_REDACTED:github-token", prompt)
+        self.assertIn("action=redacted-continued", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+    def test_balanced_redaction_removes_pgp_private_key_from_codex_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            repo = init_repo(root)
+            private_key = (
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\n"
+                "cGdwLXByaXZhdGUta2V5LWZpeHR1cmU=\n"
+                "-----END PGP PRIVATE KEY BLOCK-----"
+            )
+            (repo / "app.py").write_text(private_key + "\n", encoding="utf-8")
+            executable, record = fake_codex(root, CLEAN_REPORT)
+            result = autoreview(
+                repo, "--mode", "local", "--codex-bin", str(executable), "--no-web-search",
+            )
+            prompt = json.loads(record.read_text(encoding="utf-8"))["prompt"]
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(private_key, prompt)
+        self.assertIn("AUTOREVIEW_REDACTED:private-key", prompt)
+        self.assertIn("action=redacted-continued", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+    def test_redacted_finding_path_is_restored_before_printing(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            repo = init_repo(root)
+            provider_value = "gh" + "p_" + "A" * 24
+            original_path = f"src/{provider_value}.py"
+            protected_path = (
+                "src/" + HELPER["redaction_marker"]("github-token", provider_value) + ".py"
+            )
+            (repo / "src").mkdir()
+            (repo / original_path).write_text("value = 2\n", encoding="utf-8")
+            git(repo, "add", original_path)
+            report = dict(CLEAN_REPORT)
+            report.update(
+                findings=[{
+                    "title": "Broken value",
+                    "body": "The changed value breaks the documented behavior.",
+                    "priority": "P1",
+                    "confidence": 0.95,
+                    "category": "bug",
+                    "code_location": {"file_path": protected_path, "line": 1},
+                }],
+                overall_correctness="patch is incorrect",
+            )
+            executable, record = fake_codex(root, report)
+            result = autoreview(
+                repo, "--mode", "local", "--codex-bin", str(executable), "--no-web-search",
+            )
+            prompt = json.loads(record.read_text(encoding="utf-8"))["prompt"]
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn(original_path, prompt)
+        self.assertIn(protected_path, prompt)
+        self.assertIn(f"{original_path}:1", result.stdout)
+        self.assertNotIn(protected_path, result.stdout)
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
     def test_prompt_file_is_included_after_inline_context(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)
@@ -339,7 +438,7 @@ class AutoreviewWorkflowTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertLess(prompt.index("Inline first."), prompt.index("# Prompt file: review.md"))
 
-    def test_validate_only_validates_prompt_file_content(self) -> None:
+    def test_prompt_file_secret_is_redacted_by_default_and_blocked_in_strict(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             repo = init_repo(Path(tempdir))
             provider_value = "gh" + "p_" + "A" * 24
@@ -350,9 +449,23 @@ class AutoreviewWorkflowTests(unittest.TestCase):
             result = autoreview(
                 repo, "--mode", "local", "--prompt-file", "review.md", "--validate-only",
             )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("validation: passed", result.stdout)
-        self.assertIn("prompt file review.md", result.stderr)
+            strict = autoreview(
+                repo,
+                "--mode",
+                "local",
+                "--prompt-file",
+                "review.md",
+                "--secret-scan",
+                "strict",
+                "--validate-only",
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("validation: passed", result.stdout)
+        self.assertIn("action=redacted-continued", result.stderr)
+        self.assertNotIn(provider_value, result.stderr)
+        self.assertNotEqual(strict.returncode, 0)
+        self.assertNotIn("validation: passed", strict.stdout)
+        self.assertIn("prompt file review.md", strict.stderr)
 
     @unittest.skipUnless(hasattr(os, "symlink") and os.name != "nt", "requires POSIX symlinks")
     def test_prompt_file_rejects_symlinked_path_components(self) -> None:

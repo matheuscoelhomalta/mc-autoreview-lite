@@ -80,10 +80,17 @@ class AutoreviewCoreTests(unittest.TestCase):
                 with self.subTest(mode=mode):
                     self.assertEqual(AUTOREVIEW["choose_target"](repo, mode, None), ("local", None))
 
-    def test_fail_closed_secret_and_path_checks(self) -> None:
+    def test_balanced_redacts_signatures_ignores_assignments_and_separates_path_risk(self) -> None:
+        AUTOREVIEW["EMITTED_SECRET_WARNINGS"].clear()
         provider_value = "gh" + "p_" + "A" * 24
-        with self.assertRaisesRegex(SystemExit, "secret-like"):
-            AUTOREVIEW["require_no_secrets"]("to" + f"ken={provider_value}", "fixture")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            protected = AUTOREVIEW["protect_secret_like_content"](
+                "to" + f"ken={provider_value}", "fixture",
+            )
+        self.assertNotIn(provider_value, protected)
+        self.assertIn("AUTOREVIEW_REDACTED:github-token", protected)
+        self.assertIn("action=redacted-continued", stderr.getvalue())
         literal = "correct-" + "horse-battery-staple"
         for sample in (
             '{"pass' + f'word":"{literal}"}}',
@@ -92,23 +99,26 @@ class AutoreviewCoreTests(unittest.TestCase):
             "STRIPE_KEY=sk_" + "live_" + "A" * 24,
         ):
             with self.subTest(sample=sample.split("=", 1)[0]):
-                with self.assertRaisesRegex(SystemExit, "secret-like"):
-                    AUTOREVIEW["require_no_secrets"](sample, "fixture")
-        AUTOREVIEW["require_no_secrets"]("to" + "ken=os.environ['TOKEN']", "fixture")
-        AUTOREVIEW["require_no_secrets"]("to" + 'ken=os.environ.get("TOKEN")', "fixture")
-        AUTOREVIEW["require_no_secrets"]("to" + "ken=generate_token()", "fixture")
-        AUTOREVIEW["require_no_secrets"]("pass" + 'word="${PASSWORD}"', "fixture")
-        for path in (
-            ".env", ".ssh/id_ed25519", "../escape.py", "private.pem",
-            "credentials.json", r"foo\bar.py",
-        ):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    AUTOREVIEW["protect_secret_like_content"](sample, "fixture")
+        AUTOREVIEW["protect_secret_like_content"]("to" + "ken=os.environ['TOKEN']", "fixture")
+        AUTOREVIEW["protect_secret_like_content"]("to" + 'ken=os.environ.get("TOKEN")', "fixture")
+        AUTOREVIEW["protect_secret_like_content"]("to" + "ken=generate_token()", "fixture")
+        AUTOREVIEW["protect_secret_like_content"]("pass" + 'word="${PASSWORD}"', "fixture")
+        for path in ("../escape.py", r"foo\bar.py"):
             with self.subTest(path=path):
                 self.assertIsNotNone(AUTOREVIEW["path_risk"](path))
-        for path in (".env.example", "src/token/parser.py", "credentials/provider.py"):
+        for path in (
+            ".env", ".ssh/id_ed25519", "private.pem", "credentials.json",
+            ".env.example", "src/token/parser.py", "credentials/provider.py",
+        ):
             with self.subTest(path=path):
                 self.assertIsNone(AUTOREVIEW["path_risk"](path))
+        for path in (".env", ".ssh/id_ed25519", "private.pem", "credentials.json"):
+            with self.subTest(path=path):
+                self.assertIsNotNone(AUTOREVIEW["sensitive_path_reason"](path))
 
-    def test_camel_case_credential_assignments_fail_closed(self) -> None:
+    def test_camel_case_credential_assignments_are_silent_by_default_and_block_in_strict(self) -> None:
         literal = "correct-" + "horse-battery-staple"
         cases = (
             ("client" + "Secret", "javascript"),
@@ -123,8 +133,13 @@ class AutoreviewCoreTests(unittest.TestCase):
                     if syntax == "javascript"
                     else f'"{field}": "{literal}"'
                 )
-                with self.assertRaisesRegex(SystemExit, "secret-like"):
-                    AUTOREVIEW["require_no_secrets"](source, "fixture")
+                warning = io.StringIO()
+                with contextlib.redirect_stderr(warning):
+                    protected = AUTOREVIEW["protect_secret_like_content"](source, "fixture")
+                self.assertEqual(protected, source)
+                self.assertEqual(warning.getvalue(), "")
+                with self.assertRaisesRegex(SystemExit, "strict secret scan blocked"):
+                    AUTOREVIEW["protect_secret_like_content"](source, "fixture", policy="strict")
 
     def test_balanced_secret_scan_allows_trading_identifiers(self) -> None:
         AUTOREVIEW["EMITTED_SECRET_WARNINGS"].clear()
@@ -136,19 +151,17 @@ class AutoreviewCoreTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
             for source in benign:
                 with self.subTest(source=source):
-                    AUTOREVIEW["require_no_secrets"](source, "fixture", policy="balanced")
+                    AUTOREVIEW["protect_secret_like_content"](source, "fixture", policy="balanced")
         self.assertEqual(stderr.getvalue(), "")
 
-        warning = io.StringIO()
-        with contextlib.redirect_stderr(warning):
-            AUTOREVIEW["require_no_secrets"]('yes_token = "YES1"', "fixture", policy="balanced")
-        self.assertIn("secret-scan[medium/credential-assignment]", warning.getvalue())
-        self.assertIn("action=warning-continued", warning.getvalue())
-        self.assertNotIn("YES1", warning.getvalue())
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            AUTOREVIEW["protect_secret_like_content"]('yes_token = "YES1"', "fixture", policy="balanced")
+        self.assertEqual(stderr.getvalue(), "")
 
     def test_strict_secret_scan_blocks_ambiguous_token_fields(self) -> None:
         with self.assertRaisesRegex(SystemExit, r"medium/credential-assignment"):
-            AUTOREVIEW["require_no_secrets"](
+            AUTOREVIEW["protect_secret_like_content"](
                 'yes_token = "YES1"', "fixture", policy="strict",
             )
 
@@ -161,13 +174,46 @@ class AutoreviewCoreTests(unittest.TestCase):
             "@@ -41,1 +42,1 @@\n"
             f'+access_token = "{value}"\n'
         )
-        with self.assertRaises(SystemExit) as raised:
-            AUTOREVIEW["require_no_secrets"](patch, "staged diff", policy="balanced")
-        message = str(raised.exception)
+        warning = io.StringIO()
+        with contextlib.redirect_stderr(warning):
+            protected = AUTOREVIEW["protect_secret_like_content"](
+                patch, "staged diff", policy="balanced",
+            )
+        message = warning.getvalue()
         self.assertIn("source=src/trade.py", message)
         self.assertIn("line=42", message)
         self.assertIn("fingerprint=", message)
         self.assertNotIn(value, message)
+        self.assertNotIn(value, protected)
+        self.assertIn("AUTOREVIEW_REDACTED:github-token", protected)
+
+    def test_complete_private_key_is_redacted_by_default_and_blocked_in_strict(self) -> None:
+        private_key = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            "cHJpdmF0ZS1rZXktZml4dHVyZQ==\n"
+            "-----END RSA PRIVATE KEY-----"
+        )
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            protected = AUTOREVIEW["protect_secret_like_content"](private_key, "fixture")
+        self.assertNotIn("cHJpdmF0ZS1rZXktZml4dHVyZQ", protected)
+        self.assertIn("AUTOREVIEW_REDACTED:private-key", protected)
+        self.assertIn("action=redacted-continued", stderr.getvalue())
+        with self.assertRaisesRegex(SystemExit, "strict secret scan blocked"):
+            AUTOREVIEW["protect_secret_like_content"](private_key, "fixture", policy="strict")
+
+    def test_standard_pgp_private_key_block_is_redacted(self) -> None:
+        private_key = (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n"
+            "cGdwLXByaXZhdGUta2V5LWZpeHR1cmU=\n"
+            "-----END PGP PRIVATE KEY BLOCK-----"
+        )
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            protected = AUTOREVIEW["protect_secret_like_content"](private_key, "fixture")
+        self.assertNotIn(private_key, protected)
+        self.assertIn("AUTOREVIEW_REDACTED:private-key", protected)
+        self.assertIn("action=redacted-continued", stderr.getvalue())
+        with self.assertRaisesRegex(SystemExit, "strict secret scan blocked"):
+            AUTOREVIEW["protect_secret_like_content"](private_key, "fixture", policy="strict")
 
     def test_non_secret_sentinels_placeholders_and_multiline_calls_are_allowed(self) -> None:
         benign = (
@@ -178,8 +224,8 @@ class AutoreviewCoreTests(unittest.TestCase):
         )
         for source in benign:
             with self.subTest(source=source.splitlines()[0]):
-                AUTOREVIEW["require_no_secrets"](source, "fixture")
-        AUTOREVIEW["require_no_secrets"](
+                AUTOREVIEW["protect_secret_like_content"](source, "fixture")
+        AUTOREVIEW["protect_secret_like_content"](
             SCRIPT.read_text(encoding="utf-8"), "bundled helper source",
         )
 
@@ -188,7 +234,7 @@ class AutoreviewCoreTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             for source in sources:
                 with self.subTest(source=source.name):
-                    AUTOREVIEW["require_no_secrets"](
+                    AUTOREVIEW["protect_secret_like_content"](
                         source.read_text(encoding="utf-8"), f"bundled source {source.name}",
                     )
 
@@ -200,7 +246,7 @@ class AutoreviewCoreTests(unittest.TestCase):
         )
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            validated = AUTOREVIEW["validate_report"](report, {"app.py"})
+            validated = AUTOREVIEW["validate_report"](report, {"app.py": "app.py"})
         self.assertEqual(validated["findings"], [finding("app.py")])
         self.assertIn("out-of-scope", stderr.getvalue())
 
@@ -208,29 +254,29 @@ class AutoreviewCoreTests(unittest.TestCase):
         report = dict(CLEAN_REPORT)
         report.update(findings=[finding("other.py")], overall_correctness="patch is incorrect")
         with contextlib.redirect_stderr(io.StringIO()):
-            validated = AUTOREVIEW["validate_report"](report, {"app.py"})
+            validated = AUTOREVIEW["validate_report"](report, {"app.py": "app.py"})
         self.assertEqual(validated["findings"], [])
         self.assertEqual(validated["overall_correctness"], "patch is correct")
 
     def test_windows_finding_paths_normalize_without_weakening_scope(self) -> None:
         report = dict(CLEAN_REPORT)
         report["findings"] = [finding(r"src\app.py")]
-        validated = AUTOREVIEW["validate_report"](report, {"src/app.py"})
+        validated = AUTOREVIEW["validate_report"](report, {"src/app.py": "src/app.py"})
         self.assertEqual(validated["findings"][0]["code_location"]["file_path"], "src/app.py")
         report = dict(CLEAN_REPORT)
         report["findings"] = [finding(r"C:\src\app.py")]
         with self.assertRaisesRegex(SystemExit, "invalid file path"):
-            AUTOREVIEW["validate_report"](report, {"src/app.py"})
+            AUTOREVIEW["validate_report"](report, {"src/app.py": "src/app.py"})
 
     def test_report_validation_rejects_extra_keys_and_invalid_locations(self) -> None:
         report = dict(CLEAN_REPORT)
         report["extra"] = True
         with self.assertRaisesRegex(SystemExit, "top-level keys"):
-            AUTOREVIEW["validate_report"](report, {"app.py"})
+            AUTOREVIEW["validate_report"](report, {"app.py": "app.py"})
         report = dict(CLEAN_REPORT)
         report["findings"] = [finding("../app.py")]
         with self.assertRaisesRegex(SystemExit, "invalid file path"):
-            AUTOREVIEW["validate_report"](report, {"app.py"})
+            AUTOREVIEW["validate_report"](report, {"app.py": "app.py"})
 
     def test_clean_message_contract(self) -> None:
         output = io.StringIO()

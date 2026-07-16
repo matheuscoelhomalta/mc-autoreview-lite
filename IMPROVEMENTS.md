@@ -8,6 +8,31 @@ Princípio de produto:
 
 > O Lite deve ser leve em funcionalidades operacionais, não na qualidade do prompt nem nas garantias essenciais de revisão.
 
+## ARL-009 — Tornar o gate sensível não bloqueante por padrão
+
+- **Prioridade:** P0
+- **Status:** Concluído
+- **Objetivo:** impedir que heurísticas de sensibilidade cancelem revisões legítimas sem enviar assinaturas inequívocas de credenciais ao revisor.
+
+### Escopo
+
+- Manter `balanced` como padrão, com estas decisões:
+  - nomes de variáveis como `token`, `access_token`, `password`, `api_key` e `clientSecret` não disparam ação;
+  - nomes de arquivo como `.env`, `credentials.json` e sufixos de chave não disparam ação;
+  - assinaturas conhecidas de provider tokens, JWTs, URLs autenticadas e private keys completas são redigidas somente no bundle enviado;
+  - a revisão continua depois de avisos e redações.
+- Preservar `strict` como opt-in fail-closed para assinaturas, assignments e paths sensíveis.
+- Manter bloqueios estruturais necessários para produzir um bundle completo e estável.
+- Usar markers determinísticos com fingerprint, sem reproduzir o valor original.
+
+### Critérios de aceite
+
+- Nenhum identificador bloqueia ou gera ruído em `balanced` por conter `token`, `secret`, `password`, `credential` ou `key`.
+- Arquivos de configuração e fixtures sensíveis por nome podem ser revisados em `balanced`.
+- Uma assinatura inequívoca não aparece no prompt enviado ao Codex.
+- O revisor recebe um marker que preserva a evidência de que houve redação.
+- `strict` mantém uma opção explícita de bloqueio antes da chamada remota.
+
 ## Fora de escopo
 
 - Adicionar múltiplos engines ou painéis de revisores.
@@ -19,8 +44,10 @@ Princípio de produto:
 ## ARL-008 — Reduzir falsos positivos do scanner sem liberar credenciais
 
 - **Prioridade:** P0
-- **Status:** Concluído
+- **Status:** Superado pelo ARL-009
 - **Objetivo:** permitir vocabulário legítimo de domínio sem enviar credenciais de alta confiança ao revisor.
+
+> Registro histórico. Os critérios fail-closed abaixo foram substituídos pela redação não bloqueante definida no ARL-009 e não descrevem mais o modo padrão.
 
 ### Escopo
 

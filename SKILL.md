@@ -1,6 +1,6 @@
 ---
 name: mc-autoreview-lite
-description: "User-invoked Codex pre-commit and pre-ship review. Bare $mc-autoreview-lite runs a lean, scope-bounded local review-fix-verify loop with balanced credential scanning until no accepted/actionable findings remain; arguments select local, branch, commit, automatic, strict scanning, prompt files, dry-run, or validation-only review."
+description: "User-invoked Codex pre-commit and pre-ship review. Bare $mc-autoreview-lite runs a lean, scope-bounded local review-fix-verify loop with non-blocking balanced secret handling until no accepted/actionable findings remain; arguments select local, branch, commit, automatic, strict scanning, prompt files, dry-run, or validation-only review."
 ---
 
 # MC Autoreview Lite
@@ -46,9 +46,11 @@ Inspect sibling instances only inside the frozen scope. If every finding is reje
 
 ## Handle validation
 
-Use balanced credential scanning by default. High-confidence signatures and strong credential assignments block before remote review. Ambiguous standalone or suffix `token` fields produce a sanitized warning and continue without changing the bundle. Pass `--secret-scan strict` only when the user requests fail-closed treatment of ambiguous matches.
+Use balanced secret handling by default. Never infer that a value is a credential from an identifier such as `token`, `access_token`, `password`, `api_key`, or `clientSecret`, or from a filename such as `.env` or `credentials.json`. Name-only heuristics are silent in balanced mode: they neither alter the bundle nor produce warnings.
 
-Never weaken high-confidence detection or modify product/test identifiers merely to satisfy the scanner. Treat a scanner diagnostic as infrastructure evidence, not a product finding. Do not claim a review occurred when validation stopped before Codex.
+Known high-confidence signatures such as provider tokens, JWTs, credentialed URLs, and complete private-key blocks are replaced only in the outbound review copy with an `<AUTOREVIEW_REDACTED:...>` marker; the repository and staged state remain unchanged and the review continues. Tell the reviewer to assess the surrounding code and the presence of the marker. Pass `--secret-scan strict` only when the user explicitly requests fail-closed handling; strict blocks known signatures, credential-like assignments, and sensitive-looking paths before review.
+
+Do not add identifier allowlists or modify product/test names to satisfy the scanner. Treat diagnostics as infrastructure evidence, not product findings. Structural validation may still stop when the helper cannot build a complete, stable, bounded review target—for example unsafe path traversal, symlinks, unreadable content, source mutation, or an oversized bundle. Do not claim a review occurred when such validation or strict scanning stopped before Codex.
 
 Lite reviews one complete integrated bundle. If it is too large, use `mc-autoreview` for validated multi-pass review or split it into semantically coherent targets. Never truncate or silently omit lockfiles, schemas, manifests, policies, or other meaningful artifacts.
 
